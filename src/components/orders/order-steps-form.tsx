@@ -3,7 +3,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import Link from 'next/link'
 import { useModalForm, useSelect } from '@refinedev/antd'
-import type { HttpError } from '@refinedev/core'
+import { useCan, type HttpError } from '@refinedev/core'
 import {
   Alert,
   Button,
@@ -47,7 +47,8 @@ import { CustomerSelect } from '@/components/measurements/customer-select'
 import { MeasurementFormFields, measurementNotifications } from '@/components/measurements/measurement-form-fields'
 import { DEFAULT_MEASUREMENT_NAME, MEASUREMENTS, formatReading, type MeasurementRow } from '@/components/measurements/types'
 import { MEASUREMENT_FIELDS } from '@/types/measurements'
-import { MAX_ORDER_ITEMS, ORDER_STATUSES, ORDER_TYPES, PAYMENT_METHODS, pkr } from './constants'
+import { DELIVERED, DELIVERED_ADMIN_ONLY } from '@/lib/order-status'
+import { MAX_ORDER_ITEMS, ORDERS, ORDER_STATUSES, ORDER_TYPES, PAYMENT_METHODS, pkr } from './constants'
 
 export interface OrderFormValues {
   customer_id?: string
@@ -104,6 +105,8 @@ interface OrderStepsFormProps {
   onSubmit: () => void
   submitting?: boolean
   cancelHref: string
+  /** The order's saved status (edit). Staff may keep an order that is already Delivered. */
+  savedStatus?: string
 }
 
 /**
@@ -112,7 +115,7 @@ interface OrderStepsFormProps {
  * Measurements, Payment. All steps stay mounted (hidden), so values survive
  * moving back and forth; Next validates the current step's fields only.
  */
-export function OrderStepsForm({ form, mode, onSubmit, submitting, cancelHref }: OrderStepsFormProps) {
+export function OrderStepsForm({ form, mode, onSubmit, submitting, cancelHref, savedStatus }: OrderStepsFormProps) {
   const [step, setStep] = useState(0)
   const screens = Grid.useBreakpoint()
 
@@ -161,7 +164,7 @@ export function OrderStepsForm({ form, mode, onSubmit, submitting, cancelHref }:
       />
 
       <div hidden={step !== 0}>
-        <GeneralStep form={form} />
+        <GeneralStep form={form} savedStatus={savedStatus} />
       </div>
       <div hidden={step !== 1}>
         <MeasurementsStep form={form} mode={mode} active={step === 1} />
@@ -211,9 +214,15 @@ export function OrderStepsForm({ form, mode, onSubmit, submitting, cancelHref }:
 
 /* ------------------------------------------------------------------ steps */
 
-function GeneralStep({ form }: { form: FormInstance<OrderFormValues> }) {
+function GeneralStep({ form, savedStatus }: { form: FormInstance<OrderFormValues>; savedStatus?: string }) {
   const items = Form.useWatch('order_items', form) ?? []
   const used = (index: number) => items.filter((_, i) => i !== index).map((i) => i?.order_type)
+  // Only an admin may mark an order Delivered (the API and the database check
+  // too). An order that is already Delivered keeps the option, so staff can
+  // save other changes without touching the status.
+  const { data: canDeliver } = useCan({ resource: ORDERS, action: 'deliver' })
+  const deliverLocked = !canDeliver?.can && savedStatus !== DELIVERED
+  const deliverHint = deliverLocked && canDeliver ? (canDeliver.reason ?? DELIVERED_ADMIN_ONLY) : undefined
 
   return (
     <Sections>
@@ -259,8 +268,27 @@ function GeneralStep({ form }: { form: FormInstance<OrderFormValues> }) {
             </Form.Item>
           </Col>
           <Col xs={24} md={8}>
-            <Form.Item label="Order Status" name="status">
-              <Select options={ORDER_STATUSES.map((s) => ({ value: s, label: s }))} aria-label="Order Status" />
+            <Form.Item
+              label="Order Status"
+              name="status"
+              extra={deliverHint}
+              rules={[
+                {
+                  validator: async (_, value?: string) => {
+                    if (value === DELIVERED && deliverLocked) throw new Error(DELIVERED_ADMIN_ONLY)
+                  },
+                },
+              ]}
+            >
+              <Select
+                options={ORDER_STATUSES.map((s) => ({
+                  value: s,
+                  label: s,
+                  disabled: s === DELIVERED && deliverLocked,
+                  title: s === DELIVERED && deliverLocked ? DELIVERED_ADMIN_ONLY : undefined,
+                }))}
+                aria-label="Order Status"
+              />
             </Form.Item>
           </Col>
           <Col xs={24}>

@@ -4,6 +4,8 @@ import { callerSupabaseClient, rpcErrorStatus } from '@/lib/api-auth'
 import { UpdateOrderSchema } from '@/lib/validators'
 import { requireBusiness, requireBusinessRead } from '@/lib/business-context'
 import { omit } from '@/lib/utils'
+import { createAdminSupabaseClient } from '@/lib/supabase'
+import { DELIVERED_ADMIN_ONLY, deliveredForbidden } from '@/lib/order-status'
 
 // GET /api/orders/[id] - Get order by ID
 export async function GET(
@@ -102,6 +104,24 @@ export async function PATCH(
       !(await belongsToBusiness('measurements', [updateWithStatus.measurement_id], scope.businessId))
     ) {
       return NextResponse.json({ error: 'Customer or measurement not found' }, { status: 404 })
+    }
+
+    // Only an admin may mark an order Delivered; staff may still edit an order
+    // that is already Delivered. updateOrder writes with the service role, so
+    // the database trigger (20261226000000) cannot see the caller here: this
+    // check is the enforcement for this route.
+    if (updateWithStatus.status && deliveredForbidden(scope.user.role, updateWithStatus.status)) {
+      const { data: current, error: currentError } = await createAdminSupabaseClient()
+        .from('orders')
+        .select('status')
+        .eq('id', id)
+        .eq('business_id', scope.businessId)
+        .maybeSingle()
+      if (currentError) throw new Error(`Failed to read order status: ${currentError.message}`)
+      if (!current) return NextResponse.json({ error: 'Order not found' }, { status: 404 })
+      if (deliveredForbidden(scope.user.role, updateWithStatus.status, current.status as string)) {
+        return NextResponse.json({ error: `Forbidden - ${DELIVERED_ADMIN_ONLY}` }, { status: 403 })
+      }
     }
 
     // Update the order (scoped: an order of another business is not found)

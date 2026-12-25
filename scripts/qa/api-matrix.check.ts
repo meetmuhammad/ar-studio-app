@@ -649,8 +649,12 @@ async function main() {
     const r = await api('GET', '/api/orders/all', { token: admin }); ensure(r.status === 200 && Array.isArray(r.json.data) && r.json.data.some((o: any) => o.id === order.id), 'shape/content')
   })
   await check('GET /api/orders/[id]', 'missing', 'unknown id -> 404', async () => { ensure((await api('GET', `/api/orders/${UUID0}`, { token: admin })).status === 404, 'not 404') })
+  await check('PATCH /api/orders/[id]', 'staff', 'staff cannot mark an order Delivered -> 403, order unchanged', async () => {
+    const r = await api('PATCH', `/api/orders/${order.id}`, { token: staff, body: { status: 'Delivered' } }); ensure(r.status === 403, `status ${r.status}`)
+    ensure((await api('GET', `/api/orders/${order.id}`, { token: admin })).json.status !== 'Delivered', 'staff marked it Delivered')
+  })
   await check('PATCH /api/orders/[id]', 'persist', 'status change persists', async () => {
-    const r = await api('PATCH', `/api/orders/${order.id}`, { token: staff, body: { status: 'Delivered' } }); ensure(r.status === 200, `status ${r.status}`)
+    const r = await api('PATCH', `/api/orders/${order.id}`, { token: admin, body: { status: 'Delivered' } }); ensure(r.status === 200, `status ${r.status}`)
     ensure((await api('GET', `/api/orders/${order.id}`, { token: admin })).json.status === 'Delivered', 'not persisted')
   })
   await check('PATCH /api/orders/[id]', 'invalid', 'bad status rejected and order unchanged', async () => {

@@ -75,7 +75,9 @@ const MODULES: ModuleDef[] = [
     label: 'Orders',
     icon: <ShoppingOutlined />,
     businessScoped: true,
-    actionRoles: ADMIN_DELETE,
+    // 'deliver': setting status Delivered (src/lib/order-status.ts; the API and
+    // the trigger from 20261226000000_staff_cannot_mark_delivered.sql agree).
+    actionRoles: { ...ADMIN_DELETE, deliver: ADMIN_ONLY },
   },
   {
     name: 'measurements',
