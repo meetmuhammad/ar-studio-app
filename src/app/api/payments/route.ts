@@ -1,8 +1,14 @@
-import { NextRequest, NextResponse } from "next/server";
+import { after, NextRequest, NextResponse } from "next/server";
 import { createAdminSupabaseClient } from "@/lib/supabase";
 import { inScope, requireBusiness, requireBusinessRead } from "@/lib/business-context";
 import { callerSupabaseClient, rpcErrorStatus } from "@/lib/api-auth";
 import { readAll } from "@/lib/read-all";
+import { notifyPaymentWhatsApp } from "@/lib/whatsapp/notify-payment";
+
+// Node runtime for the WhatsApp invoice PDF; the notification runs after the
+// response (see POST) and gets time for its Meta calls.
+export const runtime = "nodejs";
+export const maxDuration = 30;
 
 export async function GET(request: NextRequest) {
   const scope = await requireBusinessRead(request);
@@ -144,6 +150,22 @@ export async function POST(request: NextRequest) {
         { error: "Failed to create payment" },
         { status: 500 }
       );
+    }
+
+    // WhatsApp (admin message + customer invoice) runs after the response is
+    // sent, so it can neither delay nor change it. notifyPaymentWhatsApp
+    // never throws; the extra catch only guards against the unexpected.
+    const recordedId = recorded?.id;
+    if (typeof recordedId === "string") {
+      try {
+        after(() =>
+          notifyPaymentWhatsApp(recordedId, { businessIds: [scope.businessId], source: "api" }).catch((error) =>
+            console.error("[whatsapp] payment notification failed:", error)
+          )
+        );
+      } catch (error) {
+        console.error("[whatsapp] could not schedule payment notification:", error);
+      }
     }
 
     // Same response as before: the payment with its order.
