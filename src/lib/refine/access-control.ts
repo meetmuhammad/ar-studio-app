@@ -2,6 +2,7 @@ import type { AccessControlProvider, CanReturnType } from '@refinedev/core'
 import { supabase } from '@/lib/supabase-client'
 import { resolveRole, type Role } from '@/lib/auth/role'
 import { isCombinedView } from '@/lib/business-store'
+import { DELIVERED_ADMIN_ONLY } from '@/lib/order-status'
 import { resourceMeta } from './resources'
 
 /**
@@ -13,7 +14,8 @@ import { resourceMeta } from './resources'
  *   Orders and Measurements are admin + staff. Same as RoleGuard.
  * - Per-action narrowing from the resource's `actionRoles`: deleting
  *   customers, orders and measurements is admin-only; payments may be read
- *   by members but only admins create, edit or delete them.
+ *   by members but only admins create, edit or delete them; only admins may
+ *   mark an order Delivered (custom action 'deliver' on orders).
  * - The admin "All businesses" view is read-only: create/edit/delete on a
  *   business-scoped module is denied there, matching authFetch and the API.
  * - Unknown resources are denied.
@@ -25,6 +27,9 @@ import { resourceMeta } from './resources'
 const WRITE_ACTIONS = new Set(['create', 'edit', 'delete', 'clone'])
 
 const ACTION_VERB: Record<string, string> = { create: 'create', edit: 'edit', delete: 'delete', clone: 'copy' }
+
+/** Custom (non-CRUD) actions with their own denial message. */
+const ACTION_REASON: Record<string, string> = { deliver: DELIVERED_ADMIN_ONLY }
 
 export const COMBINED_VIEW_READ_ONLY =
   'All businesses is a read-only view. Switch to one business to make changes.'
@@ -41,7 +46,7 @@ export function canRoleAccess(
   if (!meta.roles.includes(role)) return { can: false, reason: 'Your role cannot open this section' }
   const actionRoles = meta.actionRoles?.[action]
   if (actionRoles && !actionRoles.includes(role)) {
-    return { can: false, reason: `Only an admin can ${ACTION_VERB[action] ?? action} this` }
+    return { can: false, reason: ACTION_REASON[action] ?? `Only an admin can ${ACTION_VERB[action] ?? action} this` }
   }
   if (combinedView && meta.businessScoped && WRITE_ACTIONS.has(action)) {
     return { can: false, reason: COMBINED_VIEW_READ_ONLY }

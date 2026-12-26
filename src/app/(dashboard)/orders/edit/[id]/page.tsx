@@ -51,6 +51,7 @@ function OrderEditForm({ id }: { id: string }) {
               onSubmit={() => void submit()}
               submitting={formLoading}
               cancelHref={`/orders/show/${id}`}
+              savedStatus={record?.status}
             />
           )}
         </Form>

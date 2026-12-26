@@ -4,6 +4,7 @@ import { CreateOrderSchema, OrderQuerySchema } from '@/lib/validators'
 import { requireBusiness, requireBusinessRead } from '@/lib/business-context'
 import { callerSupabaseClient, rpcErrorStatus } from '@/lib/api-auth'
 import { createAdminSupabaseClient } from '@/lib/supabase'
+import { DELIVERED_ADMIN_ONLY, deliveredForbidden } from '@/lib/order-status'
 
 // GET /api/orders - List orders with search and pagination
 export async function GET(request: NextRequest) {
@@ -82,6 +83,12 @@ export async function POST(request: NextRequest) {
     }
 
     const validatedData = CreateOrderSchema.parse(body)
+
+    // Only an admin may mark an order Delivered (the database trigger from
+    // 20261226000000 enforces the same; this answers with a clear 403).
+    if (deliveredForbidden(scope.user.role, validatedData.status)) {
+      return NextResponse.json({ error: `Forbidden - ${DELIVERED_ADMIN_ONLY}` }, { status: 403 })
+    }
 
     // Stored exactly as before: dates as YYYY-MM-DD, `value || null` for the
     // optional fields. `balance` is always sent (null when absent) so
