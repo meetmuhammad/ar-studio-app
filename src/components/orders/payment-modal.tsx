@@ -6,6 +6,7 @@ import { useCreate, useList, useOne, useUpdate, type HttpError } from '@refinede
 import { Alert, DatePicker, Descriptions, Form, Input, InputNumber, Modal, Radio, Select, Typography } from 'antd'
 import dayjs, { type Dayjs } from 'dayjs'
 import { errorMessage } from '@/lib/refine/notifications'
+import { notifyPaymentWhatsApp } from '@/lib/notify-payment-whatsapp'
 import { joinSearchText } from '@/lib/refine/select-search'
 import { useSearchSelect } from '@/components/refine/use-search-select'
 import { ORDERS, PAYMENTS, PAYMENT_METHODS, paymentSummary, pkr, type OrderRow, type PaymentRow } from './constants'
@@ -120,12 +121,15 @@ export function PaymentModal({ open, onClose, orderId, payment, onSaved }: Payme
           errorNotification: (e) => ({ message: errorMessage(e, 'Failed to update payment'), type: 'error' }),
         })
       } else {
-        await create({
+        const { data: created } = await create({
           resource: PAYMENTS,
           values: { ...body, order_id: values.order_id ?? orderId, customer_id: order?.customer_id },
           successNotification: { message: 'Payment added successfully!', type: 'success' },
           errorNotification: (e) => ({ message: errorMessage(e, 'Failed to save payment'), type: 'error' }),
         })
+        // New payments only (never edits): WhatsApp admin message + customer
+        // invoice. Fire-and-forget; it cannot delay or fail the save.
+        notifyPaymentWhatsApp(created?.id != null ? String(created.id) : null)
       }
       onSaved?.()
       onClose()
