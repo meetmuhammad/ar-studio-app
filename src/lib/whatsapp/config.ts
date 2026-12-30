@@ -62,9 +62,9 @@ export function missingCoreConfig(config: WhatsAppConfig): string[] {
 
 /**
  * WHATSAPP_NOTIFY_MODE filter, applied to both admin and customer messages:
- *   every_payment (default) -> every new payment
+ *   every_payment (default) -> every new payment, and every new order's advance
  *   fully_paid              -> only when the remaining balance after this
- *                              payment is <= 0
+ *                              payment (or advance) is <= 0
  */
 export function shouldNotify(mode: NotifyMode, remainingBalance: number): boolean {
   if (mode === 'fully_paid') return remainingBalance <= 0.005

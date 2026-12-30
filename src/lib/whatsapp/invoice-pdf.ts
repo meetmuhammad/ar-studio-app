@@ -21,7 +21,7 @@ import fontkit from '@pdf-lib/fontkit'
 import { PDFDocument, rgb, setCharacterSpacing, type PDFFont, type PDFImage, type PDFPage, type RGB } from 'pdf-lib'
 import { BRAND } from '../brand'
 import { INVOICE_LOGO_JPEG, POPPINS_LIGHT_TTF, POPPINS_MEDIUM_TTF, POPPINS_REGULAR_TTF } from './invoice-assets'
-import { formatDate, formatPkr, paymentMethodLabel, type InvoiceData } from './invoice-data'
+import { ADVANCE_PAYMENT_ID, formatDate, formatPkr, paymentMethodLabel, type InvoiceData } from './invoice-data'
 
 // Geometry in PDF points, y measured up from the bottom of the page.
 const A4: [number, number] = [595.28, 841.89]
@@ -362,7 +362,11 @@ function layoutInvoice(data: InvoiceData, fonts: Fonts, rowHeight: number, issue
   // Payments, then totals on the same page as the last payment
   const rows: string[][] = []
   let strongRow: number | undefined
-  if (data.advancePaid > 0) rows.push([longDate(data.bookingDate), 'Advance Payment', formatPkr(data.advancePaid)])
+  if (data.advancePaid > 0) {
+    const isNew = data.payment.id === ADVANCE_PAYMENT_ID
+    if (isNew) strongRow = rows.length
+    rows.push([longDate(data.bookingDate), `Advance Payment${isNew ? ' (this payment)' : ''}`, formatPkr(data.advancePaid)])
+  }
   for (const p of data.payments) {
     const isNew = p.id === data.payment.id
     if (isNew) strongRow = rows.length

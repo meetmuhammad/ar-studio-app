@@ -28,12 +28,13 @@ businesses" view (`X-Business-Id: all`) get `400` (`BUSINESS_REQUIRED`).
 | `/api/customers/[id]/measurements` | member | — | — | — |
 | `/api/measurements` | member | member | — | — |
 | `/api/measurements/[id]` | member | — | PUT: member | **admin** |
-| `/api/orders` | member | member (`create_order`: order, items and advance ledger row in one transaction) | — | — |
+| `/api/orders` | member | member (`create_order`: order, items and advance ledger row in one transaction; with an advance, then WhatsApp notifications after the response, see WHATSAPP_SETUP.md) | — | — |
 | `/api/orders/all` | member | — | — | — |
 | `/api/orders/[id]` | member | — | PATCH: member (order and items; direct table writes) | **admin** (`delete_order`: order, items, payments and their ledger rows) |
 | `/api/payments` | member | **admin** (`record_payment`: payment + its linked ledger row, atomic; then WhatsApp notifications after the response, see WHATSAPP_SETUP.md) | — | — |
 | `/api/payments/[id]` | — | — | PATCH: **admin** (`update_payment`: payment + its ledger row, atomic) | **admin** (`delete_payment`: payment + its ledger row, atomic) |
 | `/api/notifications/payment-whatsapp` | — | **admin**, member of the payment's business (sends WhatsApp for a just-added payment; see WHATSAPP_SETUP.md) | — | — |
+| `/api/notifications/order-advance-whatsapp` | — | admin or staff, member of the order's business (sends WhatsApp for an order just created with an advance; see WHATSAPP_SETUP.md) | — | — |
 | `/api/vendors` | admin | admin | — | — |
 | `/api/vendors/[id]` | admin | — | PUT: admin | admin |
 | `/api/vendor-tags` | admin | admin | — | — |

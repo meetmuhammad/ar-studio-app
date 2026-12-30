@@ -6,6 +6,7 @@ import { MEASUREMENT_FIELDS } from '@/types/measurements'
 import { UNCATEGORIZED_ID } from '@/components/vendors/constants'
 import { ALL_BUSINESSES } from '@/lib/business-shared'
 import { getActiveBusiness } from '@/lib/business-store'
+import { notifyOrderAdvanceWhatsApp } from '@/lib/notify-order-advance-whatsapp'
 import { COMBINED_VIEW_READ_ONLY } from './access-control'
 import { getMembershipIds } from './business-scope'
 
@@ -239,9 +240,19 @@ const RULES: Record<string, ResourceRules> = {
   orders: {
     notFound: 'Order not found',
     writeVia: {
-      create: (variables, businessId) => {
+      create: async (variables, businessId) => {
         const { order, items, advance } = orderArgs(variables)
-        return rpc('create_order', { p_business_id: businessId, p_order: order, p_items: items, p_advance: advance })
+        const created = await rpc<{ id?: string; advance_paid?: number | null }>('create_order', {
+          p_business_id: businessId,
+          p_order: order,
+          p_items: items,
+          p_advance: advance,
+        })
+        // New orders with an advance only (never edits): WhatsApp admin
+        // message + customer invoice. Fire-and-forget; it cannot delay or
+        // fail the save.
+        notifyOrderAdvanceWhatsApp(created)
+        return created
       },
       update: (id, variables) => {
         const { order, items, advance } = orderArgs(variables)
