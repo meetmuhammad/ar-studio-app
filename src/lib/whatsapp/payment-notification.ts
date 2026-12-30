@@ -1,5 +1,6 @@
 /**
- * What happens when a payment is added: one template message to each admin
+ * What happens when a payment is added, or an order is created with an
+ * advance: one template message to each admin
  * number, and the PDF invoice to the customer. Pure apart from the injected
  * fetch, so it is unit-tested end to end with a mocked Meta API.
  *
@@ -64,6 +65,11 @@ export interface SendDeps {
   log?: Logger
   /** Override for tests. */
   generatePdf?: (data: InvoiceData) => Promise<Uint8Array>
+  /**
+   * Duplicate guard, called once after the configuration and notify-mode
+   * checks and right before sending. False: someone else sent it, skip.
+   */
+  claim?: () => Promise<boolean>
 }
 
 /** An error message that is safe to log: never contains the token. */
@@ -188,6 +194,11 @@ export async function sendPaymentNotifications(data: InvoiceData, deps: SendDeps
     if (!shouldNotify(config.notifyMode, data.balance)) {
       log.info(`${tag}: WHATSAPP_NOTIFY_MODE=fully_paid and ${formatPkr(data.balance)} still due, nothing sent`)
       return { status: 'skipped', reason: 'order not fully paid (WHATSAPP_NOTIFY_MODE=fully_paid)', admin: [], customer: null }
+    }
+
+    if (deps.claim && !(await deps.claim())) {
+      log.info(`${tag}: already notified, skipped (duplicate guard)`)
+      return { status: 'skipped', reason: 'already notified', admin: [], customer: null }
     }
 
     const client = createWhatsAppClient(config, deps.fetch)

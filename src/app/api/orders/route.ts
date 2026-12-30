@@ -1,10 +1,16 @@
-import { NextRequest, NextResponse } from 'next/server'
+import { after, NextRequest, NextResponse } from 'next/server'
 import { getOrders } from '@/lib/database'
 import { CreateOrderSchema, OrderQuerySchema } from '@/lib/validators'
 import { requireBusiness, requireBusinessRead } from '@/lib/business-context'
 import { callerSupabaseClient, rpcErrorStatus } from '@/lib/api-auth'
 import { createAdminSupabaseClient } from '@/lib/supabase'
 import { DELIVERED_ADMIN_ONLY, deliveredForbidden } from '@/lib/order-status'
+import { notifyOrderAdvanceWhatsApp } from '@/lib/whatsapp/notify-order-advance'
+
+// Node runtime for the WhatsApp invoice PDF; the notification runs after the
+// response (see POST) and gets time for its Meta calls.
+export const runtime = 'nodejs'
+export const maxDuration = 30
 
 // GET /api/orders - List orders with search and pagination
 export async function GET(request: NextRequest) {
@@ -131,6 +137,17 @@ export async function POST(request: NextRequest) {
       }
       console.error('POST /api/orders create_order error:', createError)
       return NextResponse.json({ error: `Failed to create order: ${createError.message}` }, { status: 500 })
+    }
+
+    // An advance sends the WhatsApp admin message + customer invoice, after
+    // the response, so it can neither delay nor change it.
+    const { id: createdId, advance_paid: advance } = created as { id?: unknown; advance_paid?: unknown }
+    if (typeof createdId === 'string' && Number(advance) > 0) {
+      try {
+        after(() => notifyOrderAdvanceWhatsApp(createdId, { businessIds: [scope.businessId], source: 'api' }))
+      } catch (error) {
+        console.error('[whatsapp] could not schedule order advance notification:', error)
+      }
     }
 
     // Same response as before: the orders row alone (create_order also

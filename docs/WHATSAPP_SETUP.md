@@ -1,13 +1,19 @@
 # WhatsApp payment notifications (Meta Cloud API)
 
-When a payment is **added** to an order, the server sends:
+When a payment is **added** to an order, or a **new order is created with an advance**, the server sends:
 
 1. **Admin**: a Utility template message to every number in `WHATSAPP_ADMIN_PHONE`.
 2. **Customer**: a Utility template message with the **PDF invoice** as a document header, to the order's customer phone.
 
-Nothing is sent unless `WHATSAPP_ENABLED=true`. Editing a payment does not send anything. Neither does the order advance (`orders.advance_paid`, set when the order is created), because it is not a payment row.
+Nothing is sent unless `WHATSAPP_ENABLED=true`. Editing a payment does not send anything.
 
-Code: `src/lib/whatsapp/` (the parameter order is documented in `cloud-api.ts`), endpoint `src/app/api/notifications/payment-whatsapp/route.ts`, tests `src/lib/whatsapp/whatsapp.test.ts`.
+For a new order with an advance, the messages are the same and use the same two templates: the amount paid is the advance, and the remaining balance is the order total minus the advance. It does not matter whether an admin or a staff member creates the order. Nothing is sent for:
+
+- a new order without an advance;
+- any edit to an existing order, including adding or changing the advance later;
+- old orders.
+
+Code: `src/lib/whatsapp/` (the parameter order is documented in `cloud-api.ts`), endpoints `payment-whatsapp` and `order-advance-whatsapp` in `src/app/api/notifications/`, tests `src/lib/whatsapp/*.test.ts`.
 
 ---
 
@@ -47,8 +53,8 @@ If the token or phone number ID is missing, nothing is sent (`not_configured`). 
 
 ### `WHATSAPP_NOTIFY_MODE`
 
-- `every_payment` (default): notify on every new payment.
-- `fully_paid`: notify only when the remaining balance **after this payment** is ≤ 0 (order fully paid or overpaid). This applies to **both** the admin message and the customer invoice.
+- `every_payment` (default): notify on every new payment and on every new order with an advance.
+- `fully_paid`: notify only when the remaining balance **after this payment** is ≤ 0 (order fully paid or overpaid). This applies to **both** the admin message and the customer invoice. An advance is treated like a payment: it sends only if it pays the whole order. An order saved with an advance but no total amount has nothing left to pay, so it also counts as fully paid.
 
 Remaining balance = `total_amount − (advance_paid + sum of all payments)`, the same figure as on the printed receipt.
 
@@ -129,17 +135,38 @@ If you rename a template, update the matching `*_TEMPLATE_NAME` variable. If you
 
 ## 4. How it is triggered
 
+### Payments
+
 - **Web app**: the payment modal records the payment, which is unchanged. Only after it succeeds does the modal call `POST /api/notifications/payment-whatsapp { paymentId }` in the background (fire-and-forget). The save never waits for the call, and a WhatsApp failure shows no error and never rolls the payment back. Edits do not call it.
 - **Mobile / API**: `POST /api/payments` notifies after it has sent its response (`after()` from `next/server`). The response is unchanged.
 - The endpoint is **admin only**: 401 without a valid token, 403 for staff, 404 for a payment outside the caller's businesses. Amounts, names and phones are loaded on the server from the payment id. Nothing from the client is trusted.
 - **Duplicates**: each payment has exactly one trigger path (web → endpoint, mobile → `/api/payments`). On top of that, only payments created in the last 15 minutes are notified, which blocks replays of old payments, and each server instance remembers which payment ids it has already sent. That memory is not shared between serverless instances, so a client that deliberately calls the endpoint twice at the same moment could send twice. If you ever need exactly-once delivery, add a table such as `whatsapp_notifications(payment_id uuid primary key, status text, sent_at timestamptz, error text)` and claim the row with `insert … on conflict do nothing` before sending. This change does not include that table.
+
+### New orders with an advance
+
+- **Web app**: the order form saves the order, its items and the advance together. Only after that succeeds does the browser call `POST /api/notifications/order-advance-whatsapp { orderId }` in the background. The save never waits for it, and a WhatsApp failure shows no error.
+- **Mobile / API**: `POST /api/orders` notifies after it has sent its response. The response is unchanged.
+- The endpoint accepts **admin and staff**, because both create orders: 401 without a valid token, 404 for an order outside the caller's businesses. Everything is loaded on the server from the order id.
+- **The advance is not a payment row**, so it is never sent a second time by the payment notifications. A later payment sends as before, and its invoice still lists the advance.
+- **Only new orders**: the order must be less than 5 minutes old and not edited since it was created (`updated_at` still equal to `created_at`).
+- **Duplicates**: just before sending, the server moves the order's `updated_at` forward, on condition that it still has its original value. The database lets only one request do that, so repeated or simultaneous calls send once, even on different server instances. No new table or column is needed. The only trace is that `updated_at` of such an order is a moment later than `created_at`.
+- **Limits**:
+  - At most one attempt per order. If Meta fails or times out, the invoice is not retried; the error is in the logs.
+  - If the browser is closed or loses its connection right after the order is saved, before the background call goes out, nothing is sent.
+  - If someone edits the order before the background call is handled (normally about a second), nothing is sent.
+  - If the same order is entered twice, those are two orders and each sends.
+  - It relies on `created_at` and `updated_at` being equal on a new order. Check once before going live, with this read-only query on orders nobody has edited: `select order_number, created_at, updated_at from orders order by created_at desc limit 20;`. If they always differ, no advance invoice is sent, and the log says `order already notified or edited since it was created`.
+- Rows inserted straight into the `orders` table (SQL, seed scripts) send nothing.
+
+### Both
+
 - **Resilience**: every call to Meta has a 10 s timeout. Meta errors, network errors, timeouts, invalid numbers and PDF errors are caught and logged with a `[whatsapp]` prefix: masked phone numbers, never the token.
 
 ## 5. Testing it
 
 1. Set the variables on a Preview deployment, with your own number in `WHATSAPP_ADMIN_PHONE` and a test customer that has your number.
-2. Add a small payment to that customer's order.
+2. Create an order for that customer with a small advance, then add a small payment to it. Each should send one admin message and one invoice.
 3. Check Vercel → *Logs* for `[whatsapp]` lines, e.g. `admin message sent to +92*******567 (wamid…)`.
 4. Common Meta errors: `190` bad or expired token; `131030` recipient not in the test number's allow-list; `132001` template name or language wrong; `132000` wrong number of parameters; `131047` only applies to free-form messages, so templates are not affected.
 
-Unit tests (no network): `node --import tsx --test src/lib/whatsapp/whatsapp.test.ts`
+Unit tests (no network): `node --import tsx --test src/lib/whatsapp/*.test.ts`

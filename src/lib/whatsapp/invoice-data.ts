@@ -38,7 +38,7 @@ export interface InvoiceData {
   advancePaid: number
   /** Every payment of the order, oldest first, including this one. */
   payments: InvoicePayment[]
-  /** The payment just added (what the notification is about). */
+  /** What the notification is about: the payment just added, or the advance of a new order. */
   payment: InvoicePayment
   totalPaid: number
   balance: number
@@ -62,6 +62,7 @@ export interface RawOrderRow {
   comments?: string | null
   total_amount?: number | string | null
   advance_paid?: number | string | null
+  payment_method?: string | null
   customers?: { name?: string | null; phone?: string | null; address?: string | null } | null
   order_items?: { order_type?: string | null; description?: string | null; created_at?: string | null }[] | null
 }
@@ -117,6 +118,25 @@ export function buildInvoiceData(order: RawOrderRow, payment: RawPaymentRow, ord
     totalPaid,
     balance: money(totalAmount - totalPaid),
   }
+}
+
+/** InvoiceData.payment.id when the notification is about the advance, which has no payments row. */
+export const ADVANCE_PAYMENT_ID = 'advance'
+
+/**
+ * A new order and its advance: the advance is the amount paid, dated on the
+ * booking date like its ledger row. `payments` stays empty, so the advance is
+ * counted once (from advance_paid).
+ */
+export function buildAdvanceInvoiceData(order: RawOrderRow): InvoiceData {
+  const advance: RawPaymentRow = {
+    id: ADVANCE_PAYMENT_ID,
+    amount: order.advance_paid ?? 0,
+    payment_method: order.payment_method ?? null,
+    payment_date: order.booking_date ?? order.created_at ?? '',
+  }
+  const data = buildInvoiceData({ ...order, advance_paid: 0 }, advance, [advance])
+  return { ...data, advancePaid: data.totalPaid, payments: [] }
 }
 
 // ---------------------------------------------------------------- formatting
