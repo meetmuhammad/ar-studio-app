@@ -6,6 +6,7 @@
  */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { PDFDocument } from 'pdf-lib'
 import { maskPhone, normalizePhone, parsePhoneList, toWhatsAppRecipient } from './phone'
 import { parseNotifyMode, readWhatsAppConfig, shouldNotify, type WhatsAppConfig } from './config'
 import {
@@ -195,7 +196,7 @@ test('PDF invoice is a real PDF', async () => {
   assert.ok(bytes.length > 1000)
 })
 
-test('PDF survives text the standard fonts cannot encode, and many rows', async () => {
+test('PDF survives text the embedded fonts cannot encode, and many rows', async () => {
   const d = invoice()
   d.customer.name = 'عائشہ “Ayesha” Khān 😊'
   d.comments = 'x'.repeat(3000)
@@ -207,6 +208,33 @@ test('PDF survives text the standard fonts cannot encode, and many rows', async 
   assert.equal(pdfText('Café'), 'Café')
   assert.equal(pdfText('عائشہ'), '?????')
   assert.equal(pdfText('a\nb'), 'a b')
+})
+
+test('PDF fits a typical order on one page, paginates long ones and stays small', async () => {
+  const pageCount = async (bytes: Uint8Array) => (await PDFDocument.load(bytes)).getPageCount()
+  const typical = await generateInvoicePdf(invoice())
+  assert.equal(await pageCount(typical), 1)
+
+  const d = invoice()
+  d.items = Array.from({ length: 40 }, (_, i) => ({ type: 'other', description: `Item ${i + 1}` }))
+  d.payments = Array.from({ length: 25 }, (_, i) => ({ ...d.payment, id: `pay-${i}` }))
+  const long = await generateInvoicePdf(d)
+  assert.ok((await pageCount(long)) > 1)
+  for (const bytes of [typical, long]) assert.ok(bytes.length < 300_000, `${bytes.length} bytes`)
+})
+
+test('PDF handles sparse, overpaid and oversized orders', async () => {
+  const sparse = invoice({ phone: null })
+  Object.assign(sparse, { items: [], comments: null, bookingDate: null, deliveryDate: null, orderCreatedAt: null, advancePaid: 0 })
+  sparse.customer.address = null
+  const oversized = invoice()
+  oversized.customer.address = 'Long address, '.repeat(300)
+  oversized.items = [{ type: '', description: 'word '.repeat(2000) }]
+  oversized.payments = [{ ...oversized.payment, notes: 'note '.repeat(1000) }]
+  for (const d of [sparse, invoice({ total: 1000 }), oversized]) {
+    const bytes = await generateInvoicePdf(d)
+    assert.ok((await PDFDocument.load(bytes)).getPageCount() >= 1)
+  }
 })
 
 // ------------------------------------------------- Cloud API payloads
