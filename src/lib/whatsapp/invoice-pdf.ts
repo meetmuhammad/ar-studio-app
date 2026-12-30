@@ -2,32 +2,61 @@
  * Server-side PDF invoice for a payment, with pdf-lib (pure JS: no headless
  * browser, works in a Vercel Node function; not the edge runtime).
  *
- * Content mirrors the printed receipt (src/components/print-receipt.tsx):
- * brand, order number and date, customer, order schedule, items, comments,
- * payment details (advance + every payment), total, total paid, balance due.
+ * The design is the Ahsan Tariq Couture invoice: black A4 page, gold lion
+ * logo, Poppins, gold rules, terms and thank-you line. The content is that of
+ * the printed receipt (src/components/print-receipt.tsx): order number and
+ * date, customer, order schedule, items, comments, payments (advance + every
+ * payment), total, total paid, balance due.
  *
- * Fonts are the PDF standard Helvetica pair, which only encode WinAnsi
- * (Latin-1 plus a few symbols). Every string goes through pdfText(), which
- * maps what it can (accents, smart quotes, dashes) and replaces the rest
- * (e.g. Urdu script) with '?', so a customer name can never make
- * generation throw. Amounts are written as 'PKR 12,000' (no currency glyph).
+ * Fonts and logo are embedded in invoice-assets.ts. The fonts cover Latin-1.
+ * Every string goes through pdfText(), which maps what it can (accents, smart
+ * quotes, dashes) and replaces the rest (e.g. Urdu script) with '?', so a
+ * customer name can never make generation throw or print empty boxes.
+ *
+ * Content is laid out first (Layout records draw operations per page) and
+ * drawn after, so the row height can adapt: the roomiest one that keeps the
+ * invoice on a single page wins.
  */
-import { PDFDocument, StandardFonts, rgb, type PDFFont, type PDFPage, type RGB } from 'pdf-lib'
+import fontkit from '@pdf-lib/fontkit'
+import { PDFDocument, rgb, setCharacterSpacing, type PDFFont, type PDFImage, type PDFPage, type RGB } from 'pdf-lib'
 import { BRAND } from '../brand'
+import { INVOICE_LOGO_JPEG, POPPINS_LIGHT_TTF, POPPINS_MEDIUM_TTF, POPPINS_REGULAR_TTF } from './invoice-assets'
 import { formatDate, formatPkr, paymentMethodLabel, type InvoiceData } from './invoice-data'
 
+// Geometry in PDF points, y measured up from the bottom of the page.
 const A4: [number, number] = [595.28, 841.89]
-const MARGIN = 42
-const GOLD = hex(BRAND.colors.accentLight)
-const INK = rgb(0.1, 0.1, 0.1)
-const MUTED = rgb(0.4, 0.4, 0.4)
-const LINE = rgb(0.75, 0.75, 0.75)
-const FILL = rgb(0.96, 0.96, 0.96)
+const LEFT = 48
+const RIGHT = 547.28
+const WIDTH = RIGHT - LEFT
+/** Left edge of the order schedule and totals blocks. */
+const BLOCK_LEFT = 347.28
 
-function hex(color: string): RGB {
-  const n = parseInt(color.replace('#', ''), 16)
-  return rgb(((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255)
-}
+const BLACK = rgb(0, 0, 0)
+const WHITE = rgb(1, 1, 1)
+const GOLD = rgb(0.82, 0.663, 0.224)
+const ROW_LINE = rgb(0.2, 0.165, 0.07)
+
+const ADDRESS = ['38C Satellite Town', 'Gujranwala, Pakistan', '0321 744 9308']
+const THANK_YOU = 'Thank you for choosing Ahsan Tariq'
+/** Two lines each at 8 pt; TERMS_TOP leaves room for exactly that. */
+const TERMS = [
+  'Advance payments are non-refundable and non-transferable, including in the event of cancellation or change of the event.',
+  'All prices and details in this invoice are mutually agreed and confirmed. Once issued, the invoice cannot be revised and no further discounts apply.',
+]
+const EMPTY = '\u2014'
+
+/** Content stays above the footer on every page, and above the terms on the last. */
+const FOOTER_TOP = 90
+const TERMS_TOP = 164
+/** First baseline below the compact header of a continuation page. */
+const CONTINUATION_TOP = 726
+
+/** Row heights to try, roomiest first; invoices longer than a page use LONG_ROW_HEIGHT. */
+const ROW_HEIGHTS = [34, 30, 26, 23, 20]
+const LONG_ROW_HEIGHT = 26
+const LINE_HEIGHT = 13
+/** A row is never split across pages unless it has more lines than this. */
+const MAX_ROW_LINES = 30
 
 const REPLACEMENTS: Record<string, string> = {
   '‘': "'", '’': "'", '‚': "'", '‛': "'",
@@ -37,7 +66,7 @@ const REPLACEMENTS: Record<string, string> = {
 }
 
 /**
- * Text the standard fonts can draw: printable ASCII and Latin-1 only, one
+ * Text the embedded fonts can draw: printable ASCII and Latin-1 only, one
  * line (newlines become spaces; callers split lines themselves first).
  */
 export function pdfText(value: unknown): string {
@@ -99,112 +128,318 @@ function wrap(text: string, font: PDFFont, size: number, width: number): string[
   return lines
 }
 
-interface Column {
-  header: string
-  width: number
-  align?: 'left' | 'right'
+interface Fonts {
+  light: PDFFont
+  regular: PDFFont
+  medium: PDFFont
 }
 
-class Writer {
-  page!: PDFPage
+interface TextStyle {
+  font: PDFFont
+  size: number
+  color: RGB
+  /** Letter spacing in points. */
+  tracking?: number
+}
+
+interface Column {
+  header: string
+  x: number
+  width: number
+  align?: 'right'
+}
+
+type Draw = (page: PDFPage) => void
+
+/** Like formatDate, with the month spelled out: '27 December 2026'. */
+const MONTH_NAMES = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December']
+function longDate(value: string | null): string {
+  return formatDate(value).replace(/^(\d+) ([A-Z][a-z]{2}) (\d{4})$/, (short, day, month, year) => {
+    const name = MONTH_NAMES.find((m) => m.startsWith(month))
+    return name ? `${day} ${name} ${year}` : short
+  })
+}
+
+/** Printed width; tracking counts between letters, not after the last one. */
+function textWidth(text: string, style: TextStyle): number {
+  return style.font.widthOfTextAtSize(text, style.size) + (style.tracking ?? 0) * Math.max(text.length - 1, 0)
+}
+
+function drawText(page: PDFPage, text: string, x: number, y: number, style: TextStyle, align: 'left' | 'right' | 'center' = 'left') {
+  const width = align === 'left' ? 0 : textWidth(text, style)
+  const left = align === 'right' ? x - width : align === 'center' ? x - width / 2 : x
+  if (style.tracking) page.pushOperators(setCharacterSpacing(style.tracking))
+  page.drawText(text, { x: left, y, size: style.size, font: style.font, color: style.color })
+  if (style.tracking) page.pushOperators(setCharacterSpacing(0))
+}
+
+function drawRule(page: PDFPage, y: number, x = LEFT, color = GOLD, thickness = 0.6) {
+  page.drawLine({ start: { x, y }, end: { x: RIGHT, y }, thickness, color })
+}
+
+/** Flows the invoice content down the pages. `y` is the lowest point used so far. */
+class Layout {
+  readonly pages: Draw[][] = [[]]
   y = 0
-  readonly width = A4[0] - MARGIN * 2
 
-  constructor(readonly doc: PDFDocument, readonly regular: PDFFont, readonly bold: PDFFont) {
-    this.addPage()
+  constructor(readonly fonts: Fonts, readonly rowHeight: number) {}
+
+  /** Tracked gold capitals, the style of every label. */
+  label(size: number, tracking: number, color = GOLD): TextStyle {
+    return { font: this.fonts.light, size, tracking, color }
   }
 
-  addPage() {
-    this.page = this.doc.addPage(A4)
-    this.y = A4[1] - MARGIN
+  add(draw: Draw) {
+    this.pages[this.pages.length - 1].push(draw)
   }
 
-  /** Start a new page when fewer than `height` points are left. */
-  ensure(height: number) {
-    if (this.y - height < MARGIN + 24) this.addPage()
+  text(text: string, x: number, y: number, style: TextStyle, align?: 'left' | 'right') {
+    this.add((page) => drawText(page, text, x, y, style, align))
   }
 
-  text(value: string, x: number, opts: { size?: number; font?: PDFFont; color?: RGB; align?: 'left' | 'right'; width?: number } = {}) {
-    const size = opts.size ?? 10
-    const font = opts.font ?? this.regular
-    const t = pdfText(value)
-    const drawX = opts.align === 'right' && opts.width ? x + opts.width - font.widthOfTextAtSize(t, size) : x
-    this.page.drawText(t, { x: drawX, y: this.y - size, size, font, color: opts.color ?? INK })
+  rule(y: number, x?: number, color?: RGB, thickness?: number) {
+    this.add((page) => drawRule(page, y, x, color, thickness))
   }
 
-  heading(title: string) {
-    this.ensure(30)
-    this.y -= 8
-    this.text(title, MARGIN, { size: 11, font: this.bold, color: GOLD })
-    this.y -= 17
+  newPage() {
+    this.pages.push([])
+    this.y = CONTINUATION_TOP
   }
 
-  /** Label: value rows in a light box. */
-  keyValues(rows: [string, string][]) {
-    const size = 9.5
-    const labelWidth = 110
-    const lines = rows.map(([label, value]) => ({
-      label,
-      value: wrap(value, this.regular, size, this.width - labelWidth - 16),
-    }))
-    const height = lines.reduce((h, l) => h + l.value.length * 13, 0) + 10
-    // Keep the box on one page unless it is taller than a page.
-    this.ensure(Math.min(height, A4[1] - MARGIN * 2 - 40))
-    this.page.drawRectangle({ x: MARGIN, y: this.y - height, width: this.width, height, color: FILL })
-    this.y -= 5
-    for (const l of lines) {
-      this.ensure(13)
-      this.text(l.label, MARGIN + 8, { size, font: this.bold })
-      for (const v of l.value) {
-        this.text(v, MARGIN + 8 + labelWidth, { size })
-        this.y -= 13
-      }
-    }
-    this.y -= 5
+  /** Break the page unless `height` more points fit above `bottom`. True if it did. */
+  ensure(height: number, bottom = FOOTER_TOP): boolean {
+    if (this.y - height >= bottom) return false
+    this.newPage()
+    return true
   }
 
-  table(columns: Column[], rows: string[][], opts: { boldRows?: Set<number>; footer?: [string, string][] } = {}) {
-    const size = 9
-    const pad = 4
-    const lineHeight = 11.5
-    const drawRow = (cells: string[], font: PDFFont, fill?: RGB) => {
-      const wrapped = cells.map((c, i) => wrap(c, font, size, columns[i].width - pad * 2))
-      const height = Math.max(...wrapped.map((w) => Math.max(w.length, 1))) * lineHeight + pad * 2
-      this.ensure(height)
-      const top = this.y
-      if (fill) this.page.drawRectangle({ x: MARGIN, y: top - height, width: this.width, height, color: fill })
-      let x = MARGIN
-      wrapped.forEach((lines, i) => {
-        const col = columns[i]
-        this.page.drawRectangle({ x, y: top - height, width: col.width, height, borderColor: LINE, borderWidth: 0.6 })
-        lines.forEach((line, n) => {
-          this.y = top - pad - n * lineHeight
-          this.text(line, x + pad, { size, font, align: col.align, width: col.width - pad * 2 })
+  /** Lines of plain text; the first baseline is `lead` below the current position. */
+  lines(lines: string[], x: number, lead: number, lineHeight: number, style: TextStyle) {
+    lines.forEach((line, i) => {
+      const step = i === 0 ? lead : lineHeight
+      if (this.ensure(step)) this.y += step
+      this.y -= step
+      this.text(line, x, this.y, style)
+    })
+  }
+
+  /**
+   * Column headers with a gold rule, then rows with thin separators. Headers
+   * repeat on every page. `after` is the height that must follow the last row
+   * on its page (above the terms), so totals are never stranded.
+   */
+  table(columns: Column[], rows: string[][], opts: { title?: string; strongRow?: number; after?: number } = {}) {
+    const above = (this.rowHeight * 22) / 34
+    const below = this.rowHeight - above
+    const headerStyle = this.label(7.5, 2)
+    const titleHeight = opts.title ? 20 : 0
+
+    // Rows wrapped and, if taller than a page allows, cut into parts.
+    const parts = rows.flatMap((row, r) => {
+      const strong = r === opts.strongRow
+      const style: TextStyle = { font: strong ? this.fonts.medium : this.fonts.regular, size: 9.5, color: WHITE }
+      const cells = row.map((cell, i) => wrap(cell, style.font, style.size, columns[i].width))
+      const count = Math.max(1, ...cells.map((c) => c.length))
+      const result: { cells: string[][]; style: TextStyle; height: number; end: boolean }[] = []
+      for (let from = 0; from < count; from += MAX_ROW_LINES) {
+        const lines = Math.min(MAX_ROW_LINES, count - from)
+        result.push({
+          cells: cells.map((c) => c.slice(from, from + lines)),
+          style,
+          height: this.rowHeight + (lines - 1) * LINE_HEIGHT,
+          end: from + lines >= count,
         })
-        x += col.width
-      })
-      this.y = top - height
+      }
+      return result
+    })
+
+    const reserve = (i: number) =>
+      parts[i].height + (i === parts.length - 1 && opts.after ? opts.after + TERMS_TOP - FOOTER_TOP : 0)
+    const header = () => {
+      for (const c of columns) {
+        const right = c.align === 'right'
+        this.text(c.header, right ? c.x + c.width : c.x, this.y, headerStyle, c.align)
+      }
+      this.y -= 10
+      this.rule(this.y)
     }
 
-    drawRow(columns.map((c) => c.header), this.bold, FILL)
-    rows.forEach((row, i) => drawRow(row, opts.boldRows?.has(i) ? this.bold : this.regular))
-    for (const [label, value] of opts.footer ?? []) {
-      const labelWidth = columns.slice(0, -1).reduce((w, c) => w + c.width, 0)
-      const last = columns[columns.length - 1]
-      this.ensure(lineHeight + pad * 2)
-      const top = this.y
-      const height = lineHeight + pad * 2
-      this.page.drawRectangle({ x: MARGIN, y: top - height, width: this.width, height, color: FILL, borderColor: LINE, borderWidth: 0.6 })
-      this.y = top - pad
-      this.text(label, MARGIN + pad, { size, font: this.bold, align: 'right', width: labelWidth - pad * 2 })
-      this.text(value, MARGIN + labelWidth + pad, { size, font: this.bold, align: 'right', width: last.width - pad * 2 })
-      this.y = top - height
+    // The current position is the baseline of the title or the header.
+    this.ensure(titleHeight + 10 + reserve(0))
+    if (opts.title) {
+      this.text(opts.title, LEFT, this.y, this.label(8, 2.4))
+      this.y -= titleHeight
     }
+    header()
+    parts.forEach((part, i) => {
+      if (i > 0 && this.ensure(reserve(i))) header()
+      const baseline = this.y - above
+      part.cells.forEach((lines, c) => {
+        const { x, width, align } = columns[c]
+        lines.forEach((line, n) => this.text(line, align === 'right' ? x + width : x, baseline - n * LINE_HEIGHT, part.style, align))
+      })
+      this.y = baseline - (part.cells.reduce((max, c) => Math.max(max, c.length), 1) - 1) * LINE_HEIGHT - below
+      if (part.end) this.rule(this.y, LEFT, ROW_LINE, 0.5)
+    })
   }
+}
+
+/** Total, paid and balance. An overpayment is spelled out, not shown as a negative balance. */
+function totalsOf(data: InvoiceData) {
+  const rows: [string, string][] = [
+    ['TOTAL ORDER AMOUNT', formatPkr(data.totalAmount)],
+    ['TOTAL PAID', formatPkr(data.totalPaid)],
+  ]
+  if (data.balance < 0) rows.push(['OVERPAID BY', formatPkr(-data.balance)])
+  return { rows, balance: formatPkr(Math.max(data.balance, 0)) }
+}
+
+function layoutInvoice(data: InvoiceData, fonts: Fonts, rowHeight: number, issued: string): Draw[][] {
+  const l = new Layout(fonts, rowHeight)
+  const value: TextStyle = { font: fonts.regular, size: 9, color: WHITE }
+  const small = l.label(7, 1.5)
+
+  // Title and invoice number / dates
+  l.text('INVOICE', LEFT, 625.1, l.label(30, 9))
+  const meta: [string, string][] = [
+    ['INVOICE NO.', pdfText(data.orderNumber)],
+    ['DATE', issued],
+    // Orders have no payment due date; the brand's invoices print a dash.
+    ['DUE DATE', EMPTY],
+  ]
+  meta.forEach(([label, text], i) => {
+    l.text(label, 397.28, 639.1 - i * 15, small)
+    l.text(text, RIGHT, 639.1 - i * 15, value, 'right')
+  })
+
+  // Order schedule, right of the customer
+  const schedule: [string, string][] = [
+    ['ORDER DATE', longDate(data.orderCreatedAt)],
+    ['BOOKING DATE', longDate(data.bookingDate)],
+    ['DELIVERY DATE', longDate(data.deliveryDate)],
+    ['STATUS', data.orderStatus],
+  ]
+  schedule.forEach(([label, text], i) => {
+    l.text(label, BLOCK_LEFT, 563.1 - i * 15, small)
+    l.text(pdfText(text), RIGHT, 563.1 - i * 15, value, 'right')
+  })
+
+  // Customer
+  const customerWidth = BLOCK_LEFT - LEFT - 24
+  l.y = 563.1
+  l.text('BILLED TO', LEFT, l.y, l.label(7.5, 2))
+  l.lines(wrap(data.customer.name, fonts.medium, 12, customerWidth), LEFT, 20, 16, { font: fonts.medium, size: 12, color: WHITE })
+  l.lines(data.customer.phone ? wrap(data.customer.phone, fonts.regular, 9, customerWidth) : [EMPTY], LEFT, 16, LINE_HEIGHT, value)
+  if (data.customer.address) l.lines(wrap(data.customer.address, fonts.regular, 9, customerWidth), LEFT, 14, LINE_HEIGHT, value)
+  // The table starts at a fixed height (a little higher with tight rows)
+  // unless the address runs long.
+  l.y = l.pages.length === 1 ? Math.min(463.1 + (ROW_HEIGHTS[0] - rowHeight) * 1.5, l.y - 30) : l.y - 36
+
+  const sectionGap = Math.max(22, rowHeight * 0.85)
+  if (data.items.length > 0) {
+    l.table(
+      [
+        { header: 'NO.', x: LEFT, width: 28 },
+        { header: 'TYPE', x: 88, width: 92 },
+        { header: 'DESCRIPTION', x: 192, width: RIGHT - 192 },
+      ],
+      data.items.map((item, i) => [
+        String(i + 1),
+        item.type ? item.type.charAt(0).toUpperCase() + item.type.slice(1) : '-',
+        item.description || '-',
+      ])
+    )
+    l.y -= sectionGap
+  }
+
+  if (data.comments?.trim()) {
+    l.ensure(16 + LINE_HEIGHT)
+    l.text('ORDER COMMENTS', LEFT, l.y, l.label(7.5, 2))
+    l.lines(wrap(data.comments.trim(), fonts.regular, 9, WIDTH), LEFT, 16, LINE_HEIGHT, value)
+    l.y -= sectionGap + 4
+  }
+
+  // Payments, then totals on the same page as the last payment
+  const rows: string[][] = []
+  let strongRow: number | undefined
+  if (data.advancePaid > 0) rows.push([longDate(data.bookingDate), 'Advance Payment', formatPkr(data.advancePaid)])
+  for (const p of data.payments) {
+    const isNew = p.id === data.payment.id
+    if (isNew) strongRow = rows.length
+    rows.push([longDate(p.date), `${p.notes || `Payment via ${paymentMethodLabel(p.method)}`}${isNew ? ' (this payment)' : ''}`, formatPkr(p.amount)])
+  }
+  if (rows.length === 0) rows.push(['-', 'No payments recorded', '-'])
+
+  const totals = totalsOf(data)
+  const totalsLead = Math.max(20, (rowHeight * 28) / 34)
+  l.table(
+    [
+      { header: 'DATE', x: LEFT, width: 128 },
+      { header: 'DESCRIPTION', x: 192, width: 240 },
+      { header: 'AMOUNT', x: 444, width: RIGHT - 444, align: 'right' },
+    ],
+    rows,
+    { title: 'PAYMENTS', strongRow, after: totalsLead + totals.rows.length * 18 - 6 + 26 }
+  )
+
+  const totalLabel = l.label(7.5, 1.8, WHITE)
+  const totalValue: TextStyle = { font: fonts.regular, size: 9.5, color: WHITE }
+  const balanceLabel = l.label(8, 2.2)
+  const balanceValue: TextStyle = { font: fonts.medium, size: 15, color: GOLD }
+  // Very large amounts push the labels left rather than running into them.
+  const left = Math.min(
+    BLOCK_LEFT,
+    ...totals.rows.map(([label, text]) => RIGHT - textWidth(text, totalValue) - 14 - textWidth(label, totalLabel)),
+    RIGHT - textWidth(totals.balance, balanceValue) - 14 - textWidth('BALANCE DUE', balanceLabel)
+  )
+  l.y -= totalsLead
+  totals.rows.forEach(([label, text], i) => {
+    l.text(label, left, l.y - i * 18, totalLabel)
+    l.text(text, RIGHT, l.y - i * 18, totalValue, 'right')
+  })
+  l.y -= totals.rows.length * 18 - 6
+  l.rule(l.y, left)
+  l.y -= 26
+  l.text('BALANCE DUE', left, l.y + 1, balanceLabel)
+  l.text(totals.balance, RIGHT, l.y, balanceValue, 'right')
+
+  // Terms, at a fixed height above the footer of the last page
+  l.text('TERMS & CONDITIONS', LEFT, 146, l.label(7.5, 2))
+  TERMS.forEach((term, i) => {
+    const y = 128 - i * 28
+    l.text(`${i + 1}.`, LEFT, y, { font: fonts.medium, size: 8, color: GOLD })
+    wrap(term, fonts.light, 8, RIGHT - 66).forEach((line, n) => l.text(line, 66, y - n * 12, { font: fonts.light, size: 8, color: WHITE }))
+  })
+  return l.pages
+}
+
+/** Background, header and footer of one page. */
+function drawFrame(page: PDFPage, index: number, count: number, data: InvoiceData, fonts: Fonts, logo: PDFImage) {
+  const small: TextStyle = { font: fonts.light, size: 7, tracking: 1.5, color: GOLD }
+  // Bleeds past the page so no viewer shows a light hairline at the edge.
+  page.drawRectangle({ x: -2, y: -2, width: A4[0] + 4, height: A4[1] + 4, color: BLACK })
+  if (index === 0) {
+    page.drawImage(logo, { x: 48.6, y: 705.9, width: 137.8, height: 88 })
+    ADDRESS.forEach((line, i) =>
+      drawText(page, line.toUpperCase(), RIGHT, 762.5 - i * 14, { ...small, size: 8, tracking: 1.6 }, 'right')
+    )
+    drawRule(page, 677.1)
+  } else {
+    page.drawImage(logo, { x: 48.2, y: 766, width: 62.6, height: 40 })
+    const number = pdfText(data.orderNumber)
+    const style: TextStyle = { font: fonts.regular, size: 9, color: WHITE }
+    drawText(page, number, RIGHT, 782, style, 'right')
+    drawText(page, 'INVOICE NO.', RIGHT - textWidth(number, style) - 14, 782, small, 'right')
+    drawRule(page, 752)
+  }
+  drawRule(page, 74)
+  drawText(page, THANK_YOU.toUpperCase(), A4[0] / 2, 52, { ...small, size: 7.5, tracking: 2.4 }, 'center')
+  if (count > 1) drawText(page, `${index + 1} / ${count}`, RIGHT, 52, small, 'right')
 }
 
 export async function generateInvoicePdf(data: InvoiceData, opts: { generatedAt?: Date } = {}): Promise<Uint8Array> {
   const doc = await PDFDocument.create()
+  doc.registerFontkit(fontkit)
   const generatedAt = opts.generatedAt ?? new Date()
   doc.setTitle(pdfText(`Invoice ${data.orderNumber}`))
   doc.setAuthor(BRAND.name)
@@ -213,89 +448,29 @@ export async function generateInvoicePdf(data: InvoiceData, opts: { generatedAt?
   doc.setCreationDate(generatedAt)
   doc.setModificationDate(generatedAt)
 
-  const regular = await doc.embedFont(StandardFonts.Helvetica)
-  const bold = await doc.embedFont(StandardFonts.HelveticaBold)
-  const w = new Writer(doc, regular, bold)
-
-  // Letterhead
-  w.text(BRAND.name.toUpperCase(), MARGIN, { size: 18, font: bold, color: GOLD })
-  w.text('PAYMENT RECEIPT', MARGIN, { size: 12, font: bold, align: 'right', width: w.width })
-  w.y -= 22
-  w.text(`Order #${data.orderNumber}`, MARGIN, { size: 10, font: bold, align: 'right', width: w.width })
-  w.y -= 14
-  w.text(`Issued ${formatDate(generatedAt.toISOString())}`, MARGIN, { size: 8.5, color: MUTED, align: 'right', width: w.width })
-  w.y -= 12
-  w.page.drawLine({ start: { x: MARGIN, y: w.y }, end: { x: MARGIN + w.width, y: w.y }, thickness: 1.5, color: GOLD })
-  w.y -= 8
-
-  w.heading('Customer Information')
-  const customerRows: [string, string][] = [['Name', data.customer.name], ['Phone', data.customer.phone || '-']]
-  if (data.customer.address) customerRows.push(['Address', data.customer.address])
-  w.keyValues(customerRows)
-
-  w.heading('Order Schedule')
-  w.keyValues([
-    ['Order date', formatDate(data.orderCreatedAt)],
-    ['Booking date', formatDate(data.bookingDate)],
-    ['Delivery date', formatDate(data.deliveryDate)],
-    ['Status', data.orderStatus],
-  ])
-
-  if (data.items.length > 0) {
-    w.heading('Order Items')
-    w.table(
-      [
-        { header: '#', width: 30 },
-        { header: 'Type', width: 90 },
-        { header: 'Description', width: w.width - 120 },
-      ],
-      data.items.map((item, i) => [String(i + 1), item.type ? item.type.charAt(0).toUpperCase() + item.type.slice(1) : '-', item.description || '-'])
-    )
+  // The font files are already subsets (about 15 KB each), so they are embedded whole.
+  const fonts: Fonts = {
+    light: await doc.embedFont(POPPINS_LIGHT_TTF),
+    regular: await doc.embedFont(POPPINS_REGULAR_TTF),
+    medium: await doc.embedFont(POPPINS_MEDIUM_TTF),
   }
+  const logo = await doc.embedJpg(INVOICE_LOGO_JPEG)
 
-  if (data.comments) {
-    w.heading('Order Comments')
-    w.keyValues([['Comments', data.comments]])
-  }
-
-  w.heading('Payment Details')
-  const rows: string[][] = []
-  const boldRows = new Set<number>()
-  if (data.advancePaid > 0) rows.push([formatDate(data.bookingDate), 'Advance Payment', formatPkr(data.advancePaid)])
-  for (const p of data.payments) {
-    const description = `${p.notes || `Payment via ${paymentMethodLabel(p.method)}`}${p.id === data.payment.id ? ' (this payment)' : ''}`
-    if (p.id === data.payment.id) boldRows.add(rows.length)
-    rows.push([formatDate(p.date), description, formatPkr(p.amount)])
-  }
-  if (rows.length === 0) rows.push(['-', 'No payments recorded', '-'])
-  w.table(
-    [
-      { header: 'Date', width: 90 },
-      { header: 'Description', width: w.width - 200 },
-      { header: 'Amount', width: 110, align: 'right' },
-    ],
-    rows,
-    {
-      boldRows,
-      footer: [
-        ['Total Order Amount', formatPkr(data.totalAmount)],
-        ['Total Paid', formatPkr(data.totalPaid)],
-        ['Balance Due', formatPkr(data.balance)],
-      ],
+  const issued = longDate(generatedAt.toISOString())
+  let pages: Draw[][] | undefined
+  for (const rowHeight of ROW_HEIGHTS) {
+    const attempt = layoutInvoice(data, fonts, rowHeight, issued)
+    if (attempt.length === 1) {
+      pages = attempt
+      break
     }
-  )
+  }
+  pages ??= layoutInvoice(data, fonts, LONG_ROW_HEIGHT, issued)
 
-  w.ensure(40)
-  w.y -= 22
-  w.text(`Thank you for choosing ${BRAND.name}.`, MARGIN, { size: 10, font: bold })
-  w.y -= 14
-  w.text('This receipt was generated automatically when your payment was recorded.', MARGIN, { size: 8, color: MUTED })
-
-  // Page numbers
-  const pages = doc.getPages()
-  pages.forEach((page, i) => {
-    const label = `${pdfText(BRAND.name)}  |  Order #${pdfText(data.orderNumber)}  |  Page ${i + 1} of ${pages.length}`
-    page.drawText(label, { x: MARGIN, y: MARGIN - 18, size: 7.5, font: regular, color: MUTED })
+  pages.forEach((draws, i) => {
+    const page = doc.addPage(A4)
+    drawFrame(page, i, pages.length, data, fonts, logo)
+    for (const draw of draws) draw(page)
   })
 
   return doc.save()
