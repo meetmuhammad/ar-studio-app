@@ -67,9 +67,11 @@ export async function getAuthUser(request: Request): Promise<AuthUser | null> {
  */
 export async function requireRole(
   request: Request,
-  allowedRoles: UserRole[]
+  allowedRoles: UserRole[],
+  /** Token-to-user lookup; injectable so route logic can be unit-tested. */
+  getUser: (request: Request) => Promise<AuthUser | null> = getAuthUser
 ): Promise<{ user: AuthUser } | NextResponse> {
-  const user = await getAuthUser(request)
+  const user = await getUser(request)
 
   if (!user) {
     return NextResponse.json(
@@ -88,8 +90,8 @@ export async function requireRole(
   return { user }
 }
 
-export function requireAdmin(request: Request) {
-  return requireRole(request, ['admin'])
+export function requireAdmin(request: Request, getUser?: (request: Request) => Promise<AuthUser | null>) {
+  return requireRole(request, ['admin'], getUser)
 }
 
 export function requireAuth(request: Request) {
