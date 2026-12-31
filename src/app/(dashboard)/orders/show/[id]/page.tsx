@@ -4,8 +4,9 @@ import { useState } from 'react'
 import Link from 'next/link'
 import { useParams } from 'next/navigation'
 import { Show } from '@refinedev/antd'
-import { useCan, useDelete, useList, useOne, useShow, type HttpError } from '@refinedev/core'
+import { useCan, useDelete, useList, useOne, usePermissions, useShow, type HttpError } from '@refinedev/core'
 import {
+  App,
   Button,
   Col,
   Descriptions,
@@ -25,12 +26,14 @@ import {
 import {
   DeleteOutlined,
   DollarOutlined,
+  DownloadOutlined,
   EditOutlined,
   FileTextOutlined,
   PlusOutlined,
   PrinterOutlined,
   ShoppingOutlined,
   UnorderedListOutlined,
+  WhatsAppOutlined,
 } from '@ant-design/icons'
 import dayjs from 'dayjs'
 import { openMeasurementPrintPreview, openPrintPreview } from '@/lib/print-utils'
@@ -51,8 +54,25 @@ import {
   type PaymentRow,
 } from '@/components/orders/constants'
 import { MEASUREMENTS, type MeasurementRow } from '@/components/measurements/types'
+import { authFetch } from '@/lib/auth-fetch'
+import type { Role } from '@/lib/auth/role'
+import { maskPhone, normalizePhone } from '@/lib/whatsapp/phone'
 
 const day = (value?: string | null) => (value ? dayjs(value).format('MMM D, YYYY') : '—')
+
+/** The `error` of a JSON error response, else a generic message. */
+async function responseError(response: Response, fallback: string): Promise<string> {
+  try {
+    const body = (await response.json()) as { error?: unknown }
+    if (typeof body?.error === 'string' && body.error) return body.error
+  } catch {
+    // Not JSON.
+  }
+  return `${fallback} (HTTP ${response.status})`
+}
+
+/** filename="..." from a Content-Disposition header. */
+const dispositionFilename = (header: string | null) => /filename="?([^";]+)"?/i.exec(header ?? '')?.[1]
 
 export default function OrderShowPage() {
   const { id } = useParams<{ id: string }>()
@@ -83,6 +103,14 @@ export default function OrderShowPage() {
   const { data: canDeletePayment } = useCan({ resource: PAYMENTS, action: 'delete' })
   const { mutate: removePayment } = useDelete<PaymentRow, HttpError>()
 
+  // Invoice actions are admin only (the API re-checks with requireAdmin).
+  const { data: role } = usePermissions<Role>({})
+  const isAdmin = role === 'admin'
+  const { message, modal } = App.useApp()
+  const [downloading, setDownloading] = useState(false)
+  // 'confirming' while the dialog is open: the button stays disabled (double-click guard).
+  const [sendState, setSendState] = useState<'idle' | 'confirming' | 'sending'>('idle')
+
   if (query.isError) {
     return (
       <Show title="Order" headerButtons={() => null} contentProps={transparentContent}>
@@ -103,11 +131,90 @@ export default function OrderShowPage() {
   const summary = order ? paymentSummary(order, payments) : null
   const denied = (d?: { can: boolean; reason?: string }) => (d?.can === false ? d.reason : undefined)
 
+  const downloadInvoice = async () => {
+    if (!order) return
+    setDownloading(true)
+    try {
+      const response = await authFetch(`/api/orders/${id}/invoice`)
+      if (!response.ok) throw new Error(await responseError(response, 'Could not download the invoice'))
+      const blob = await response.blob()
+      const url = URL.createObjectURL(blob)
+      const link = document.createElement('a')
+      link.href = url
+      link.download = dispositionFilename(response.headers.get('Content-Disposition')) ?? `Invoice-${order.order_number}.pdf`
+      document.body.appendChild(link)
+      link.click()
+      link.remove()
+      URL.revokeObjectURL(url)
+    } catch (e) {
+      message.error(e instanceof Error ? e.message : 'Could not download the invoice')
+    } finally {
+      setDownloading(false)
+    }
+  }
+
+  const sendInvoice = async () => {
+    try {
+      const response = await authFetch(`/api/orders/${id}/invoice/whatsapp`, { method: 'POST' })
+      if (!response.ok) throw new Error(await responseError(response, 'Could not send the invoice'))
+      const body = (await response.json()) as { recipient?: string }
+      message.success(`Invoice sent on WhatsApp to ${body.recipient ?? 'the customer'}`)
+    } catch (e) {
+      message.error(e instanceof Error ? e.message : 'Could not send the invoice')
+    }
+  }
+
+  const confirmSendInvoice = () => {
+    if (!order || sendState !== 'idle') return
+    const phone = normalizePhone(order.customers?.phone)
+    if (!phone) {
+      message.error('Customer has no valid WhatsApp phone number')
+      return
+    }
+    setSendState('confirming')
+    modal.confirm({
+      title: 'Send invoice on WhatsApp',
+      icon: <WhatsAppOutlined />,
+      content: `Send the latest invoice to ${order.customers?.name ?? 'the customer'} on ${maskPhone(phone)}?`,
+      okText: 'Send',
+      onOk: async () => {
+        setSendState('sending')
+        await sendInvoice()
+        setSendState('idle')
+      },
+      onCancel: () => setSendState('idle'),
+    })
+  }
+
+  const hasPayment = payments.length > 0 || (summary?.advance ?? 0) > 0
+
+  const invoiceButtons = order && isAdmin && (
+    <>
+      <Button icon={<DownloadOutlined />} loading={downloading} disabled={downloading} onClick={downloadInvoice}>
+        Download invoice
+      </Button>
+      <Tooltip title={hasPayment ? undefined : 'This order has no payment yet. Record a payment or an advance first.'}>
+        {/* A disabled button fires no mouse events, so the tooltip needs a wrapper to show. */}
+        <span>
+        <Button
+          icon={<WhatsAppOutlined />}
+          loading={sendState === 'sending'}
+          disabled={!hasPayment || sendState !== 'idle' || paymentsQuery.isLoading}
+          onClick={confirmSendInvoice}
+        >
+          Send invoice on WhatsApp
+        </Button>
+        </span>
+      </Tooltip>
+    </>
+  )
+
   const printButtons = order && (
     <>
       <Button icon={<PrinterOutlined />} onClick={() => openPrintPreview({ order, payments: payments.map(toPrintPayment) })}>
         Print Receipt
       </Button>
+      {invoiceButtons}
       {measurement && (
         <Button icon={<FileTextOutlined />} onClick={() => openMeasurementPrintPreview({ order, measurement })}>
           Print Measurement

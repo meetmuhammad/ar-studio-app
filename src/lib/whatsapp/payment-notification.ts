@@ -176,21 +176,28 @@ function overall(results: ChannelResult[]): NotificationStatus {
   return 'skipped'
 }
 
+/** Disabled or missing the token / phone number id: the result to return, else null. */
+function configProblem(config: WhatsAppConfig, log: Logger, tag: string): NotificationResult | null {
+  if (!config.enabled) {
+    log.info(`${tag}: WhatsApp disabled (WHATSAPP_ENABLED is not 'true'), nothing sent`)
+    return { status: 'disabled', admin: [], customer: null }
+  }
+  const missing = missingCoreConfig(config)
+  if (missing.length > 0) {
+    log.warn(`${tag}: WhatsApp not configured (missing ${missing.join(', ')}), nothing sent`)
+    return { status: 'not_configured', reason: `missing ${missing.join(', ')}`, admin: [], customer: null }
+  }
+  return null
+}
+
 export async function sendPaymentNotifications(data: InvoiceData, deps: SendDeps): Promise<NotificationResult> {
   const { config } = deps
   const log = deps.log ?? consoleLogger
   const tag = `order ${data.orderNumber} payment ${data.payment.id}`
 
   try {
-    if (!config.enabled) {
-      log.info(`${tag}: WhatsApp disabled (WHATSAPP_ENABLED is not 'true'), nothing sent`)
-      return { status: 'disabled', admin: [], customer: null }
-    }
-    const missing = missingCoreConfig(config)
-    if (missing.length > 0) {
-      log.warn(`${tag}: WhatsApp not configured (missing ${missing.join(', ')}), nothing sent`)
-      return { status: 'not_configured', reason: `missing ${missing.join(', ')}`, admin: [], customer: null }
-    }
+    const problem = configProblem(config, log, tag)
+    if (problem) return problem
     if (!shouldNotify(config.notifyMode, data.balance)) {
       log.info(`${tag}: WHATSAPP_NOTIFY_MODE=fully_paid and ${formatPkr(data.balance)} still due, nothing sent`)
       return { status: 'skipped', reason: 'order not fully paid (WHATSAPP_NOTIFY_MODE=fully_paid)', admin: [], customer: null }
@@ -209,6 +216,37 @@ export async function sendPaymentNotifications(data: InvoiceData, deps: SendDeps
     return { status: overall([...admin, customer]), admin, customer }
   } catch (error) {
     // Defensive: the helpers above already catch, but nothing may escape.
+    const reason = safeMessage(error, config.accessToken)
+    log.error(`${tag}: unexpected error: ${reason}`)
+    return { status: 'failed', reason, admin: [], customer: null }
+  }
+}
+
+/**
+ * The customer invoice only (PDF + customer template), never the admin
+ * message: an admin re-sending the current invoice from the order page.
+ * WHATSAPP_NOTIFY_MODE does not apply (an explicit request, not an automatic
+ * notification); the duplicate guard (`claim`) does. Never throws.
+ */
+export async function sendCustomerInvoice(
+  data: InvoiceData,
+  deps: SendDeps
+): Promise<NotificationResult> {
+  const { config } = deps
+  const log = deps.log ?? consoleLogger
+  const tag = `order ${data.orderNumber} invoice resend`
+
+  try {
+    const problem = configProblem(config, log, tag)
+    if (problem) return problem
+    if (deps.claim && !(await deps.claim())) {
+      log.info(`${tag}: already being sent, skipped (duplicate guard)`)
+      return { status: 'skipped', reason: 'already sent a moment ago', admin: [], customer: null }
+    }
+    const client = createWhatsAppClient(config, deps.fetch)
+    const customer = await sendCustomer(client, data, config, log, deps.generatePdf ?? ((d) => generateInvoicePdf(d)))
+    return { status: overall([customer]), reason: customer.reason, admin: [], customer }
+  } catch (error) {
     const reason = safeMessage(error, config.accessToken)
     log.error(`${tag}: unexpected error: ${reason}`)
     return { status: 'failed', reason, admin: [], customer: null }

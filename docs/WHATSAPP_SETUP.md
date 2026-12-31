@@ -148,6 +148,13 @@ If you rename a template, update the matching `*_TEMPLATE_NAME` variable. If you
 - **Mobile / API**: `POST /api/orders` notifies after it has sent its response. The response is unchanged.
 - The endpoint accepts **admin and staff**, because both create orders: 401 without a valid token, 404 for an order outside the caller's businesses. Everything is loaded on the server from the order id.
 - **The advance is not a payment row**, so it is never sent a second time by the payment notifications. A later payment sends as before, and its invoice still lists the advance.
+
+### Manually, from the order page (admins)
+
+- **Download Invoice** calls `GET /api/orders/[id]/invoice` and saves the current PDF as `Invoice-<order number>.pdf`. It never contacts Meta.
+- **Send Invoice on WhatsApp** asks for confirmation, then calls `POST /api/orders/[id]/invoice/whatsapp`. This sends **only the customer template** (with the PDF), never the admin alert. *Amount paid* is the latest payment (by payment date, then creation time), or the advance if the order has no payments. *Remaining balance* is the current balance. `WHATSAPP_NOTIFY_MODE` does not apply, because an admin asked for the send explicitly.
+- Both endpoints are **admin only**: 401 without a valid token, 403 for staff, 404 for an order outside the caller's businesses. The send returns a clear error for each failure, and the page shows it: 409 when there is no payment and no advance, 422 when there is no valid customer phone, 429 when the same order was sent less than 10 seconds ago (per server instance), 503 when WhatsApp is disabled or not configured, and 502 when Meta fails.
+- Code and tests: `src/lib/whatsapp/order-invoice.ts`, `order-invoice.test.ts`.
 - **Only new orders**: the order must be less than 5 minutes old and not edited since it was created (`updated_at` still equal to `created_at`).
 - **Duplicates**: just before sending, the server moves the order's `updated_at` forward, on condition that it still has its original value. The database lets only one request do that, so repeated or simultaneous calls send once, even on different server instances. No new table or column is needed. The only trace is that `updated_at` of such an order is a moment later than `created_at`.
 - **Limits**:
